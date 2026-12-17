@@ -66,6 +66,19 @@ fn parse_commit(
     let committer = request
         .committer
         .map_or_else(|| author.clone(), |who| identity(who, now));
+    let additional_parents = request
+        .additional_parents
+        .iter()
+        .map(|id| {
+            let oid = parse_oid(id, format)?;
+            if oid.is_zero() {
+                return Err(Status::invalid_argument(
+                    "additional_parents cannot contain the zero id",
+                ));
+            }
+            Ok(oid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(NewCommit {
         branch: request.branch,
         expected: expected(request.expected_old_commit, format)?,
@@ -77,6 +90,7 @@ fn parse_commit(
             .into_iter()
             .map(change)
             .collect::<Result<_, _>>()?,
+        additional_parents,
     })
 }
 
@@ -234,5 +248,22 @@ mod tests {
             }
         ));
         change(put(42)).unwrap_err();
+    }
+
+    #[test]
+    fn additional_parents_are_parsed_and_zero_id_is_refused() {
+        let mut req = request();
+        req.additional_parents = vec![ObjectId {
+            hex: "a".repeat(40),
+        }];
+        let parsed = parse_commit(req, 0, ObjectFormat::Sha1).unwrap();
+        assert_eq!(parsed.additional_parents.len(), 1);
+
+        let mut zero_req = request();
+        zero_req.additional_parents = vec![ObjectId {
+            hex: "0".repeat(40),
+        }];
+        let err = parse_commit(zero_req, 0, ObjectFormat::Sha1).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }

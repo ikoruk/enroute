@@ -48,9 +48,14 @@ message CreateCommitRequest {
   Identity author = 5;
   // Who made the commit, under the same rules. Unset is the author.
   Identity committer = 6;
-  // At least one, and each path at most once. Applied together against the
-  // branch's tree.
+  // At least one (unless `additional_parents` is non-empty), and each path at
+  // most once. Applied together against the branch's tree.
   repeated PathChange changes = 7;
+  // Additional parent commits beyond the branch's current tip, such as the
+  // merged branch tip for a merge commit. Each must name an existing commit in
+  // this repository, and duplicate parent ids are refused. When non-empty,
+  // `changes` may be empty.
+  repeated common.v1alpha1.ObjectId additional_parents = 8;
 }
 
 // What the branch must hold for the commit to land.

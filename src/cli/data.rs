@@ -410,6 +410,7 @@ fn commit_request(args: CommitArgs) -> Result<api::CreateCommitRequest> {
         author: Some(author),
         committer: None,
         changes,
+        additional_parents: Vec::new(),
     })
 }
 

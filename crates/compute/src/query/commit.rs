@@ -97,8 +97,12 @@ pub(crate) struct NewCommit {
     pub author: Identity,
     /// Who made the commit.
     pub committer: Identity,
-    /// At least one, each path at most once.
+    /// At least one (unless `additional_parents` is non-empty), each path at
+    /// most once.
     pub changes: Vec<PathChange>,
+    /// Additional parent commits beyond the branch's current tip (e.g. for a
+    /// merge commit).
+    pub additional_parents: Vec<Oid>,
 }
 
 /// A commit that landed.
@@ -133,7 +137,11 @@ pub(crate) async fn create_commit(
     if commit.message.contains('\0') {
         return Err(Error::Invalid("the message holds a NUL byte".into()));
     }
-    let edits = edits(&commit.changes, compute.config.max_object_bytes)?;
+    let edits = edits(
+        &commit.changes,
+        !commit.additional_parents.is_empty(),
+        compute.config.max_object_bytes,
+    )?;
     for attempt in 0..COMMIT_ATTEMPTS {
         if attempt > 0 {
             snap = snapshot(compute, repo).await?;
@@ -205,8 +213,12 @@ struct Edit<'a> {
 
 /// Check every change, and split its path. A file over `max_object` bytes
 /// is refused here, as a push would be.
-fn edits(changes: &[PathChange], max_object: u64) -> Result<Vec<Edit<'_>>, Error> {
-    if changes.is_empty() {
+fn edits(
+    changes: &[PathChange],
+    allow_empty: bool,
+    max_object: u64,
+) -> Result<Vec<Edit<'_>>, Error> {
+    if changes.is_empty() && !allow_empty {
         return Err(Error::Invalid("no changes".into()));
     }
     let mut seen = HashSet::new();
@@ -289,11 +301,33 @@ async fn build(
     edits: &[Edit<'_>],
     commit: &NewCommit,
 ) -> Result<Built, Error> {
+    let mut parents = Vec::with_capacity(
+        usize::from(parent.is_some()) + commit.additional_parents.len(),
+    );
+    if let Some(p) = parent {
+        parents.push(p);
+    }
+    let mut seen_parents: HashSet<Oid> = parents.iter().copied().collect();
+    for &extra in &commit.additional_parents {
+        if !seen_parents.insert(extra) {
+            return Err(Error::Invalid(format!(
+                "duplicate parent commit {extra}"
+            )));
+        }
+        // Verify each additional parent exists and is a commit object.
+        commit_tree(snap, extra).await?;
+        parents.push(extra);
+    }
+
     let base = match parent {
         Some(parent) => Some(commit_tree(snap, parent).await?),
         None => None,
     };
-    let trees = load_trees(snap, base, edits).await?;
+    let trees = if edits.is_empty() {
+        HashMap::new()
+    } else {
+        load_trees(snap, base, edits).await?
+    };
     let mut builder = Builder {
         snap,
         trees,
@@ -311,13 +345,20 @@ async fn build(
         };
         resolved.push((edit.path.as_slice(), change));
     }
-    let tree = match builder.edit_tree(base, "", &resolved)? {
-        Some(tree) => tree,
-        None => builder.add(Kind::Tree, Bytes::new())?,
+    let tree = if resolved.is_empty() {
+        match base {
+            Some(tree) => tree,
+            None => builder.add(Kind::Tree, Bytes::new())?,
+        }
+    } else {
+        match builder.edit_tree(base, "", &resolved)? {
+            Some(tree) => tree,
+            None => builder.add(Kind::Tree, Bytes::new())?,
+        }
     };
     let text = write_commit(
         tree,
-        parent.as_slice(),
+        &parents,
         &commit.author.signature(),
         &commit.committer.signature(),
         commit.message.as_bytes(),
@@ -595,16 +636,18 @@ mod tests {
                 mode,
             },
         };
-        edits(&[], u64::MAX).unwrap_err();
+        edits(&[], false, u64::MAX).unwrap_err();
+        assert!(edits(&[], true, u64::MAX).unwrap().is_empty());
         edits(
             &[put("a", FileMode::Regular), put("a", FileMode::Executable)],
+            false,
             u64::MAX,
         )
         .unwrap_err();
-        edits(&[put("x/.gitmodules", FileMode::Symlink)], u64::MAX).unwrap_err();
-        edits(&[put("x/GITMOD~1", FileMode::Symlink)], u64::MAX).unwrap_err();
-        edits(&[put(".gitmodules", FileMode::Regular)], u64::MAX).unwrap();
-        edits(&[put("a", FileMode::Regular)], 1).unwrap();
-        edits(&[put("a", FileMode::Regular)], 0).unwrap_err();
+        edits(&[put("x/.gitmodules", FileMode::Symlink)], false, u64::MAX).unwrap_err();
+        edits(&[put("x/GITMOD~1", FileMode::Symlink)], false, u64::MAX).unwrap_err();
+        edits(&[put(".gitmodules", FileMode::Regular)], false, u64::MAX).unwrap();
+        edits(&[put("a", FileMode::Regular)], false, 1).unwrap();
+        edits(&[put("a", FileMode::Regular)], false, 0).unwrap_err();
     }
 }
