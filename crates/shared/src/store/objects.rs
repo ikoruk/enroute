@@ -190,6 +190,65 @@ impl Objects {
         }
     }
 
+    /// Best-effort compare-and-swap for maintenance records (such as layer
+    /// sweep records and deleted-repo trash markers). Uses conditional writes
+    /// (`If-Match` / `If-None-Match`) when supported; if the object store
+    /// rejects the conditional header as unsupported (`501 Not Implemented` /
+    /// `NotSupported`), falls back to an unconditional overwrite.
+    ///
+    /// A real compare-and-swap conflict (`412 Precondition Failed` /
+    /// `AlreadyExists`) still returns `Ok(None)` without overwriting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store request fails for a reason other than a
+    /// lost race or unsupported conditional-write header.
+    pub async fn put_if_or_overwrite(
+        &self,
+        path: &str,
+        data: bytes::Bytes,
+        expected: Option<&ObjectVersion>,
+    ) -> Result<Option<ObjectVersion>> {
+        let mode = match expected {
+            Some(v) => object_store::PutMode::Update(v.clone()),
+            None => object_store::PutMode::Create,
+        };
+        let opts = object_store::PutOptions {
+            mode,
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&StorePath::from(path), PutPayload::from(data.clone()), opts)
+            .await
+        {
+            Ok(r) => Ok(Some(ObjectVersion {
+                e_tag: r.e_tag,
+                version: r.version,
+            })),
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            ) => Ok(None),
+            Err(e) if is_conditional_put_unsupported(&e) => {
+                tracing::debug!(
+                    path,
+                    error = %e,
+                    "object store rejected conditional write; falling back to unconditional put"
+                );
+                let r = self
+                    .store
+                    .put(&StorePath::from(path), PutPayload::from(data))
+                    .await?;
+                Ok(Some(ObjectVersion {
+                    e_tag: r.e_tag,
+                    version: r.version,
+                }))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Read the object `path`, if it exists.
     ///
     /// # Errors
@@ -251,5 +310,59 @@ impl Objects {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether `err` indicates the object store does not implement conditional
+/// `PutObject` headers (such as `If-Match` on older S3-compatible gateways).
+fn is_conditional_put_unsupported(err: &object_store::Error) -> bool {
+    if matches!(
+        err,
+        object_store::Error::NotImplemented { .. } | object_store::Error::NotSupported { .. }
+    ) {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("501")
+        || msg.contains("NotImplemented")
+        || msg.contains("Not Implemented")
+        || msg.contains("If-Match")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditional_put_unsupported_classifier_distinguishes_errors() {
+        assert!(is_conditional_put_unsupported(
+            &object_store::Error::NotImplemented {
+                operation: "put_opts".into(),
+                implementer: "s3".into(),
+            }
+        ));
+        assert!(is_conditional_put_unsupported(
+            &object_store::Error::NotSupported {
+                source: "conditional put disabled".into(),
+            }
+        ));
+        assert!(is_conditional_put_unsupported(
+            &object_store::Error::Generic {
+                store: "S3",
+                source: "HTTP 501 Not Implemented for If-Match".into(),
+            }
+        ));
+        assert!(!is_conditional_put_unsupported(
+            &object_store::Error::Precondition {
+                path: "p".into(),
+                source: "412 Precondition Failed".into(),
+            }
+        ));
+        assert!(!is_conditional_put_unsupported(
+            &object_store::Error::Generic {
+                store: "S3",
+                source: "HTTP 500 Internal Server Error".into(),
+            }
+        ));
     }
 }

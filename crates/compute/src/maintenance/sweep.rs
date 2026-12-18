@@ -219,7 +219,7 @@ async fn write_record(
     let data = serde_json::to_vec(record)?;
     if node
         .objects
-        .put_if(path, data.into(), version)
+        .put_if_or_overwrite(path, data.into(), version)
         .await?
         .is_none()
     {
@@ -282,7 +282,7 @@ async fn reclaim_one(node: &Maintainer, repo: &str, epoch: u64, path: &str) -> R
     delete_batched(node, repo, &delete).await?;
     let data = serde_json::to_vec(&trash)?;
     node.objects
-        .put_if(path, data.into(), Some(&version))
+        .put_if_or_overwrite(path, data.into(), Some(&version))
         .await?;
     Ok(delete.len())
 }
