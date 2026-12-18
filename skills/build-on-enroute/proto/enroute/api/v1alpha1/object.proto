@@ -15,6 +15,11 @@ service ObjectService {
   // One object's kind and size, then its bytes.
   rpc GetObject(GetObjectRequest) returns (stream GetObjectResponse);
 
+  // Stream up to 1,000 objects from a single repository snapshot in request
+  // order. Missing objects arrive as headers with `OBJECT_KIND_UNSPECIFIED`
+  // and no data chunks.
+  rpc GetObjects(GetObjectsRequest) returns (stream GetObjectsResponse);
+
   // Returns metadata for up to 10,000 objects without reading their contents.
   rpc StatObjects(StatObjectsRequest) returns (StatObjectsResponse);
 
@@ -215,6 +220,28 @@ message ObjectHeader {
   uint64 size = 2;
   // Set when the request set `revision`.
   ResolvedRevision resolved = 3;
+}
+
+message GetObjectsRequest {
+  common.v1alpha1.RepoKey repo = 1;
+  // Object IDs to read in request order (maximum 1,000).
+  repeated common.v1alpha1.ObjectId object_ids = 2;
+}
+
+message GetObjectsResponse {
+  oneof chunk {
+    // Starts the next object in request order. When the object does not exist
+    // in the repository, `kind` is `OBJECT_KIND_UNSPECIFIED`, `size` is 0, and
+    // no `data` chunks follow before the next `header`.
+    BatchObjectHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message BatchObjectHeader {
+  common.v1alpha1.ObjectId object_id = 1;
+  ObjectKind kind = 2;
+  uint64 size = 3;
 }
 
 enum ObjectKind {

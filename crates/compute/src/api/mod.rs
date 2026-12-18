@@ -8,6 +8,7 @@
 
 mod commit;
 mod objects;
+mod pack;
 mod refs;
 mod repository;
 mod sync;
@@ -19,6 +20,7 @@ use tonic::Status;
 
 use enroute_api::api::v1alpha1::commit_service_server::CommitServiceServer;
 use enroute_api::api::v1alpha1::object_service_server::ObjectServiceServer;
+use enroute_api::api::v1alpha1::pack_service_server::PackServiceServer;
 use enroute_api::api::v1alpha1::ref_service_server::RefServiceServer;
 use enroute_api::api::v1alpha1::repository_service_server::RepositoryServiceServer;
 use enroute_api::api::v1alpha1::sync_service_server::SyncServiceServer;
@@ -107,6 +109,10 @@ pub fn router(
         tonic::service::Routes::new(RefServiceServer::new(api.clone()))
             .add_service(RepositoryServiceServer::new(api.clone()))
             .add_service(ObjectServiceServer::new(api.clone()))
+            .add_service(
+                PackServiceServer::new(api.clone())
+                    .max_decoding_message_size(pack::MAX_PACK_MESSAGE_BYTES),
+            )
             .add_service(SyncServiceServer::new(api.clone()))
             .add_service(
                 CommitServiceServer::new(api).max_decoding_message_size(commit::MAX_REQUEST_BYTES),
@@ -159,6 +165,7 @@ mod reflection {
             "enroute/api/v1alpha1/repository.proto",
             "enroute/api/v1alpha1/ref.proto",
             "enroute/api/v1alpha1/object.proto",
+            "enroute/api/v1alpha1/pack.proto",
             "enroute/api/v1alpha1/sync.proto",
             "enroute/api/v1alpha1/commit.proto",
             "enroute/hook/v1alpha1/hook.proto",

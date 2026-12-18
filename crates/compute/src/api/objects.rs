@@ -6,11 +6,12 @@ use tonic::{Request, Response, Status};
 
 use enroute_api::api::v1alpha1::object_service_server::ObjectService;
 use enroute_api::api::v1alpha1::{
-    Commit, DiffCommitRequest, DiffCommitResponse, FileChange, FileMode, FindMergeBasesRequest,
-    FindMergeBasesResponse, GetObjectRequest, GetObjectResponse, Identity, ListCommitsRequest,
-    ListCommitsResponse, ListTreeRequest, ListTreeResponse, ObjectHeader, ObjectKind,
-    ResolvedRevision, Revision, StatObject, StatObjectsRequest, StatObjectsResponse, TreeEntry,
-    get_object_response,
+    BatchObjectHeader, Commit, DiffCommitRequest, DiffCommitResponse, FileChange, FileMode,
+    FindMergeBasesRequest, FindMergeBasesResponse, GetObjectRequest, GetObjectResponse,
+    GetObjectsRequest, GetObjectsResponse, Identity, ListCommitsRequest, ListCommitsResponse,
+    ListTreeRequest, ListTreeResponse, ObjectHeader, ObjectKind, ResolvedRevision, Revision,
+    StatObject, StatObjectsRequest, StatObjectsResponse, TreeEntry, get_object_response,
+    get_objects_response,
 };
 use enroute_api::common::v1alpha1::ObjectId as WireObjectId;
 
@@ -28,6 +29,9 @@ const OBJECT_CHUNK_BYTES: usize = 512 * 1024;
 /// How many tree entries go in one message: well under the 4 MiB most
 /// gRPC clients take by default.
 const TREE_BATCH_ENTRIES: usize = 1_000;
+
+/// How many IDs one `GetObjects` request takes.
+const GET_OBJECTS_LIMIT: usize = 1_000;
 
 /// How many IDs one `StatObjects` request takes: well under the 4 MiB most
 /// gRPC servers decode by default, even with SHA-256 IDs.
@@ -137,6 +141,7 @@ fn object_kind(kind: Kind) -> ObjectKind {
 #[tonic::async_trait]
 impl ObjectService for Api {
     type GetObjectStream = ResponseStream<GetObjectResponse>;
+    type GetObjectsStream = ResponseStream<GetObjectsResponse>;
     type ListTreeStream = ResponseStream<ListTreeResponse>;
     type ListCommitsStream = ResponseStream<ListCommitsResponse>;
     type DiffCommitStream = ResponseStream<DiffCommitResponse>;
@@ -173,6 +178,76 @@ impl ObjectService for Api {
             });
         }
         Ok(Response::new(streamed(messages)))
+    }
+
+    #[tracing::instrument(name = "enroute::grpc::get_objects", skip(self, request))]
+    async fn get_objects(
+        &self,
+        request: Request<GetObjectsRequest>,
+    ) -> Result<Response<Self::GetObjectsStream>, Status> {
+        let request = request.into_inner();
+        if request.object_ids.len() > GET_OBJECTS_LIMIT {
+            return Err(Status::invalid_argument(format!(
+                "too many object_ids (maximum {GET_OBJECTS_LIMIT})"
+            )));
+        }
+        let (_, snap) = self.snapshot(request.repo.as_ref()).await?;
+        let oids = request
+            .object_ids
+            .iter()
+            .map(|id| parse_oid(id, snap.format()))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            for oid in oids {
+                match query::get_object(&snap, oid).await {
+                    Ok((kind, data)) => {
+                        let header = GetObjectsResponse {
+                            chunk: Some(get_objects_response::Chunk::Header(BatchObjectHeader {
+                                object_id: Some(wire_oid(oid)),
+                                kind: object_kind(kind).into(),
+                                size: u64::try_from(data.len()).unwrap_or(u64::MAX),
+                            })),
+                        };
+                        if tx.send(Ok(header)).await.is_err() {
+                            return;
+                        }
+                        let mut rest = bytes::Bytes::from(Arc::unwrap_or_clone(data));
+                        while !rest.is_empty() {
+                            let chunk = rest.split_to(OBJECT_CHUNK_BYTES.min(rest.len()));
+                            let msg = GetObjectsResponse {
+                                chunk: Some(get_objects_response::Chunk::Data(chunk)),
+                            };
+                            if tx.send(Ok(msg)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(query::Error::Missing(_)) => {
+                        let header = GetObjectsResponse {
+                            chunk: Some(get_objects_response::Chunk::Header(BatchObjectHeader {
+                                object_id: Some(wire_oid(oid)),
+                                kind: ObjectKind::Unspecified.into(),
+                                size: 0,
+                            })),
+                        };
+                        if tx.send(Ok(header)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        drop(tx.send(Err(Status::from(err))).await);
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(futures::stream::unfold(
+            rx,
+            |mut rx| async move { rx.recv().await.map(|item| (item, rx)) },
+        ))))
     }
 
     #[tracing::instrument(name = "enroute::grpc::stat_objects", skip(self, request))]

@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package enroute.api.v1alpha1;
+
+import "enroute/common/v1alpha1/common.proto";
+
+// Direct Git pack protocol execution for trusted application frontends (such as
+// SSH or git:// servers) that have already authorized the caller and resolved
+// the repository key. Runs over the gRPC API listener without HTTP framing or
+// redundant `authorize` hook round trips, while still enforcing `visible_refs`,
+// `pre_receive`, and `post_receive` hooks.
+service PackService {
+  // Return the raw Git ref/capability advertisement (without the Smart HTTP
+  // `# service=...` prelude) for git-upload-pack or git-receive-pack.
+  rpc AdvertiseRefs(AdvertiseRefsRequest) returns (AdvertiseRefsResponse);
+
+  // Run one git-upload-pack request (protocol v0/v1 or v2) and stream the raw
+  // Git pack/ls-refs wire output.
+  rpc UploadPack(UploadPackRequest) returns (stream PackDataChunk);
+
+  // Run one git-receive-pack push by streaming raw command pkt-lines and
+  // packfile bytes, returning the raw report-status wire response.
+  rpc ReceivePack(stream ReceivePackRequest) returns (ReceivePackResponse);
+}
+
+enum PackServiceKind {
+  PACK_SERVICE_KIND_UNSPECIFIED = 0;
+  PACK_SERVICE_KIND_UPLOAD_PACK = 1;
+  PACK_SERVICE_KIND_RECEIVE_PACK = 2;
+}
+
+message PackCaller {
+  // Caller identifier recorded on traces and passed to hooks.
+  string actor = 1;
+  // Opaque application context passed to `visible_refs`, `pre_receive`, and
+  // `post_receive` hooks (at most 8 KiB).
+  bytes context = 2;
+}
+
+message AdvertiseRefsRequest {
+  common.v1alpha1.RepoKey repo = 1;
+  PackServiceKind service = 2;
+  // True when the client negotiated `GIT_PROTOCOL=version=2`.
+  bool protocol_v2 = 3;
+  PackCaller caller = 4;
+}
+
+message AdvertiseRefsResponse {
+  // Raw Git wire advertisement (pkt-line frames without Smart HTTP header).
+  bytes payload = 1;
+}
+
+message UploadPackRequest {
+  common.v1alpha1.RepoKey repo = 1;
+  bool protocol_v2 = 2;
+  PackCaller caller = 3;
+  // Raw Git upload-pack wire request (pkt-lines).
+  bytes payload = 4;
+}
+
+message PackDataChunk {
+  bytes data = 1;
+}
+
+message ReceivePackRequest {
+  oneof part {
+    // Must be the first message on the stream.
+    ReceivePackHeader header = 1;
+    // Raw Git receive-pack wire bytes (command pkt-lines followed by packfile).
+    bytes data = 2;
+  }
+}
+
+message ReceivePackHeader {
+  common.v1alpha1.RepoKey repo = 1;
+  PackCaller caller = 2;
+}
+
+message ReceivePackResponse {
+  // Raw Git receive-pack report-status wire response.
+  bytes payload = 1;
+}
