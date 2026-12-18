@@ -6,12 +6,12 @@ use tonic::{Request, Response, Status};
 
 use enroute_api::api::v1alpha1::object_service_server::ObjectService;
 use enroute_api::api::v1alpha1::{
-    BatchObjectHeader, Commit, DiffCommitRequest, DiffCommitResponse, FileChange, FileMode,
-    FindMergeBasesRequest, FindMergeBasesResponse, GetObjectRequest, GetObjectResponse,
-    GetObjectsRequest, GetObjectsResponse, Identity, ListCommitsRequest, ListCommitsResponse,
-    ListTreeRequest, ListTreeResponse, ObjectHeader, ObjectKind, ResolvedRevision, Revision,
-    StatObject, StatObjectsRequest, StatObjectsResponse, TreeEntry, get_object_response,
-    get_objects_response,
+    BatchObjectHeader, Commit, DiffCommitRequest, DiffCommitResponse, DiffPatchRequest,
+    DiffPatchResponse, FileChange, FileMode, FindMergeBasesRequest, FindMergeBasesResponse,
+    GetObjectRequest, GetObjectResponse, GetObjectsRequest, GetObjectsResponse, Identity,
+    ListCommitsRequest, ListCommitsResponse, ListTreeRequest, ListTreeResponse, ObjectHeader,
+    ObjectKind, ResolvedRevision, Revision, StatObject, StatObjectsRequest, StatObjectsResponse,
+    TreeEntry, get_object_response, get_objects_response,
 };
 use enroute_api::common::v1alpha1::ObjectId as WireObjectId;
 
@@ -145,6 +145,7 @@ impl ObjectService for Api {
     type ListTreeStream = ResponseStream<ListTreeResponse>;
     type ListCommitsStream = ResponseStream<ListCommitsResponse>;
     type DiffCommitStream = ResponseStream<DiffCommitResponse>;
+    type DiffPatchStream = ResponseStream<DiffPatchResponse>;
 
     #[tracing::instrument(name = "enroute::grpc::get_object", skip(self, request))]
     async fn get_object(
@@ -478,6 +479,54 @@ impl ObjectService for Api {
             last.renames_incomplete = diff.renames_incomplete;
         }
         Ok(Response::new(streamed(batches)))
+    }
+
+    #[tracing::instrument(name = "enroute::grpc::diff_patch", skip(self, request))]
+    async fn diff_patch(
+        &self,
+        request: Request<DiffPatchRequest>,
+    ) -> Result<Response<Self::DiffPatchStream>, Status> {
+        let request = request.into_inner();
+        let (_, snap) = self.snapshot(request.repo.as_ref()).await?;
+        let (oid, _) = required(
+            &snap,
+            request.commit_id.as_ref(),
+            request.revision.as_ref(),
+            "commit_id",
+            true,
+        )
+        .await?;
+        let base = named(
+            &snap,
+            request.base_commit_id.as_ref(),
+            request.base_revision.as_ref(),
+            "base_commit_id",
+            true,
+        )
+        .await?
+        .map(|(base, _)| base);
+        let renames = request
+            .renames
+            .map(|r| query::Similarity::from_percent(r.min_similarity_percent))
+            .transpose()?;
+        let context_lines = usize::try_from(request.context_lines.unwrap_or(3)).unwrap_or(3);
+        let patch = query::diff_patch(
+            &snap,
+            oid,
+            base,
+            renames,
+            context_lines,
+            request.max_blob_bytes,
+        )
+        .await?;
+
+        let mut chunks = Vec::new();
+        let mut rest = bytes::Bytes::from(patch);
+        while !rest.is_empty() {
+            let piece = rest.split_to(OBJECT_CHUNK_BYTES.min(rest.len()));
+            chunks.push(DiffPatchResponse { data: piece });
+        }
+        Ok(Response::new(streamed(chunks)))
     }
 
     #[tracing::instrument(name = "enroute::grpc::find_merge_bases", skip(self, request))]

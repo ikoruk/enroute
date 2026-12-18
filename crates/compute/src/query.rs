@@ -11,6 +11,7 @@
 //!   the push numbered them in (bases from different pushes keep push order).
 
 mod commit;
+mod patch;
 mod refs;
 mod renames;
 mod revision;
@@ -32,6 +33,7 @@ use crate::repo::serve::{FetchArgs, Plan, Sink, plan, write_pack};
 use crate::repo::view::{DenseId, Snapshot};
 
 pub(crate) use self::commit::{Expected, FileMode, NewCommit, PathChange, PathEdit, create_commit};
+pub(crate) use self::patch::diff_patch;
 pub(crate) use self::refs::RefView;
 pub(crate) use self::renames::Similarity;
 pub(crate) use self::revision::{peel_tags, resolve_revision};

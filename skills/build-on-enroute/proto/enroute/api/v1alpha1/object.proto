@@ -33,6 +33,10 @@ service ObjectService {
   // Which paths lie between two commits, and the blobs on each side of them.
   rpc DiffCommit(DiffCommitRequest) returns (stream DiffCommitResponse);
 
+  // Compute a Git-format unified diff patch between two commits in-process on
+  // the compute node without streaming raw blobs over gRPC.
+  rpc DiffPatch(DiffPatchRequest) returns (stream DiffPatchResponse);
+
   // Where two commits' histories last agreed — `git merge-base --all`.
   //
   // What a branch changed is read against the commit it left the other branch
@@ -478,4 +482,27 @@ message DiffCommitResponse {
   // Identical entries are still paired, and similar ones may arrive as a
   // delete and an add.
   bool renames_incomplete = 5;
+}
+
+message DiffPatchRequest {
+  common.v1alpha1.RepoKey repo = 1;
+  // Base commit (or unset to diff against `commit_id`'s first parent, matching
+  // `DiffCommitRequest`). Set this or `base_revision`, not both.
+  common.v1alpha1.ObjectId base_commit_id = 2;
+  // Target commit. Set this or `revision`, not both.
+  common.v1alpha1.ObjectId commit_id = 3;
+  Revision base_revision = 4;
+  Revision revision = 5;
+  // Number of unchanged context lines around each hunk (default 3 when unset).
+  optional uint32 context_lines = 6;
+  // Optional rename detection (same semantics as `DiffCommitRequest.renames`).
+  RenameDetection renames = 7;
+  // Optional maximum decoded blob size (bytes) to diff as text; larger blobs
+  // are emitted as binary placeholders. Zero defaults to 8 MiB.
+  uint64 max_blob_bytes = 8;
+}
+
+message DiffPatchResponse {
+  // Raw Git unified diff patch bytes.
+  bytes data = 1;
 }
