@@ -18,9 +18,6 @@ Enroute is a `0.x` release with the following current limits.
 
 - Git smart HTTP is supported; SSH and `git://` are not.
 - Enroute does not terminate TLS or authenticate API callers.
-- Fetches and `PushToRemote` can send a delta before its base. A receiving
-  Git that asked for a thin pack must be version 2.50 or later. An earlier
-  version can reject the pack with `REF_DELTA at offset N already resolved`.
 - `PushToRemote` and `FetchFromRemote` support `https` remotes with basic or
   bearer credentials. They do not use SSH, persist remotes, or follow
   redirects. `FetchFromRemote` needs a remote that speaks protocol v2.

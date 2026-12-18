@@ -97,6 +97,7 @@ pub(crate) struct FetchArgs {
 }
 
 /// An object to send, with where its stored entry is.
+#[derive(Clone, Copy)]
 pub(crate) struct Planned {
     pub d: DenseId,
     pub loc: EntryLoc,
@@ -543,12 +544,81 @@ fn assemble(
         };
         objects.push(Planned { d, loc, emit });
     }
+    order_bases_before_deltas(&mut objects);
     Ok(Plan {
         objects,
         shallow,
         unshallow,
         ofs_delta: args.ofs_delta,
     })
+}
+
+/// The in-pack delta base that `p` references when emitted, if any.
+fn effective_base(p: &Planned) -> Option<DenseId> {
+    match p.emit {
+        Emit::Whole => None,
+        Emit::Stored => p.loc.base,
+        Emit::Delta(base) => Some(base),
+    }
+}
+
+/// Reorder `objects` when any entry references a delta base that appears later
+/// in `objects`, so every delta is emitted after its base.
+///
+/// Git < 2.50 (`index-pack --fix-thin`) rejects forward `REF_DELTA` entries
+/// with `REF_DELTA at offset N already resolved`. Ordering every base before
+/// its deltas preserves compatibility with Git < 2.50 (e.g. Ubuntu 20.04,
+/// 22.04, 24.04) and allows `Out::stored` to emit smaller `OFS_DELTA` entries.
+///
+/// In the common case where every base already has a smaller `DenseId` than its
+/// delta, this is a single linear scan with zero allocations.
+fn order_bases_before_deltas(objects: &mut Vec<Planned>) {
+    if !objects
+        .iter()
+        .any(|p| effective_base(p).is_some_and(|b| b >= p.d))
+    {
+        return;
+    }
+
+    let index_of: HashMap<DenseId, usize> = objects
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.d, i))
+        .collect();
+    // 0 = unvisited, 1 = on active chain, 2 = emitted.
+    let mut state = vec![0u8; objects.len()];
+    let mut ordered = Vec::with_capacity(objects.len());
+    let mut chain = Vec::new();
+
+    for start in 0..objects.len() {
+        if state[start] == 2 {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            state[cur] = 1;
+            chain.push(cur);
+            let Some(base) = effective_base(&objects[cur]) else {
+                break;
+            };
+            let Some(&base_idx) = index_of.get(&base) else {
+                break;
+            };
+            match state[base_idx] {
+                0 => cur = base_idx,
+                1 => {
+                    objects[cur].emit = Emit::Whole;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        while let Some(idx) = chain.pop() {
+            state[idx] = 2;
+            ordered.push(objects[idx]);
+        }
+    }
+    *objects = ordered;
 }
 
 /// Objects per window: re-encoding within a window runs in parallel, and
@@ -936,5 +1006,84 @@ impl machine::Machine for PackWriter {
             // Replay groups pin their own bytes.
             r.resume(ticket);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use foldhash::HashSetExt;
+
+    use super::*;
+
+    fn planned(d: u32, base: Option<u32>, emit: Emit) -> Planned {
+        Planned {
+            d,
+            loc: EntryLoc {
+                off: 0,
+                len: 16,
+                base,
+            },
+            emit,
+        }
+    }
+
+    fn assert_bases_precede_deltas(objects: &[Planned]) {
+        let mut seen = HashSet::new();
+        for p in objects {
+            if let Some(b) = effective_base(p) {
+                assert!(
+                    seen.contains(&b),
+                    "delta {:?} emitted before its base {:?}",
+                    p.d,
+                    b
+                );
+            }
+            seen.insert(p.d);
+        }
+    }
+
+    #[test]
+    fn forward_delta_chains_are_ordered_base_first() {
+        // Multi-hop forward chain: 1 -> 4 -> 7 -> 2 (and 0 -> none, 3 -> 1, 5 -> 0).
+        let mut objects = vec![
+            planned(0, None, Emit::Stored),
+            planned(1, Some(4), Emit::Stored),
+            planned(2, None, Emit::Stored),
+            planned(3, Some(1), Emit::Stored),
+            planned(4, Some(7), Emit::Stored),
+            planned(5, Some(0), Emit::Stored),
+            planned(6, None, Emit::Whole),
+            planned(7, Some(2), Emit::Stored),
+        ];
+        order_bases_before_deltas(&mut objects);
+        assert_eq!(objects.len(), 8);
+        assert_bases_precede_deltas(&objects);
+    }
+
+    #[test]
+    fn already_ordered_plan_keeps_exact_storage_order() {
+        let original = vec![
+            planned(0, None, Emit::Stored),
+            planned(1, Some(0), Emit::Stored),
+            planned(2, Some(1), Emit::Stored),
+            planned(3, None, Emit::Whole),
+            planned(4, Some(3), Emit::Delta(3)),
+        ];
+        let mut objects = original.clone();
+        order_bases_before_deltas(&mut objects);
+        let orig_ids: Vec<_> = original.iter().map(|p| p.d).collect();
+        let after_ids: Vec<_> = objects.iter().map(|p| p.d).collect();
+        assert_eq!(orig_ids, after_ids);
+    }
+
+    #[test]
+    fn cycle_guard_breaks_corrupt_cycle_without_looping() {
+        let mut objects = vec![
+            planned(1, Some(2), Emit::Stored),
+            planned(2, Some(1), Emit::Stored),
+        ];
+        order_bases_before_deltas(&mut objects);
+        assert_eq!(objects.len(), 2);
+        assert_bases_precede_deltas(&objects);
     }
 }
