@@ -34,6 +34,7 @@ fn put_as(path: &str, content: &[u8], mode: FileMode) -> PathChange {
         change: Some(path_change::Change::Put(PutFile {
             content: content.to_vec().into(),
             mode: mode.into(),
+            existing_blob_id: None,
         })),
     }
 }
@@ -59,6 +60,7 @@ fn commit(repo: &str, message: &str, changes: Vec<PathChange>) -> CreateCommitRe
         author: Some(ada()),
         committer: None,
         changes,
+        additional_parents: vec![],
     }
 }
 

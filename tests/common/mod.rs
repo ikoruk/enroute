@@ -384,6 +384,7 @@ pub(crate) fn put_as(
         change: Some(api::path_change::Change::Put(api::PutFile {
             content: content.into(),
             mode: mode.into(),
+            existing_blob_id: None,
         })),
     }
 }

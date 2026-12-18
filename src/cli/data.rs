@@ -429,6 +429,7 @@ fn put_change(path: &str, content: Vec<u8>, mode: api::FileMode) -> api::PathCha
         change: Some(api::path_change::Change::Put(api::PutFile {
             content: content.into(),
             mode: mode.into(),
+            existing_blob_id: None,
         })),
     }
 }

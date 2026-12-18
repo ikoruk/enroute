@@ -88,7 +88,7 @@ fn parse_commit(
         changes: request
             .changes
             .into_iter()
-            .map(change)
+            .map(|c| change(c, format))
             .collect::<Result<_, _>>()?,
         additional_parents,
     })
@@ -127,10 +127,10 @@ fn expected(expected: Option<ExpectedOldCommit>, format: ObjectFormat) -> Result
     }
 }
 
-fn change(change: WirePathChange) -> Result<PathChange, Status> {
+fn change(change: WirePathChange, format: ObjectFormat) -> Result<PathChange, Status> {
     let edit = match change.change {
-        Some(path_change::Change::Put(file)) => PathEdit::Put {
-            mode: match WireFileMode::try_from(file.mode) {
+        Some(path_change::Change::Put(file)) => {
+            let mode = match WireFileMode::try_from(file.mode) {
                 Ok(WireFileMode::Unspecified | WireFileMode::Regular) => FileMode::Regular,
                 Ok(WireFileMode::Executable) => FileMode::Executable,
                 Ok(WireFileMode::Symlink) => FileMode::Symlink,
@@ -140,9 +140,29 @@ fn change(change: WirePathChange) -> Result<PathChange, Status> {
                         change.path, file.mode
                     )));
                 }
-            },
-            content: file.content,
-        },
+            };
+            if let Some(id) = file.existing_blob_id {
+                if !file.content.is_empty() {
+                    return Err(Status::invalid_argument(format!(
+                        "{}: put cannot set both content and existing_blob_id",
+                        change.path
+                    )));
+                }
+                let blob = parse_oid(&id, format)?;
+                if blob.is_zero() {
+                    return Err(Status::invalid_argument(format!(
+                        "{}: existing_blob_id cannot be the zero id",
+                        change.path
+                    )));
+                }
+                PathEdit::PutExisting { blob, mode }
+            } else {
+                PathEdit::Put {
+                    mode,
+                    content: file.content,
+                }
+            }
+        }
         Some(path_change::Change::Delete(_)) => PathEdit::Delete,
         None => {
             return Err(Status::invalid_argument(format!(
@@ -238,16 +258,68 @@ mod tests {
             change: Some(path_change::Change::Put(PutFile {
                 content: bytes::Bytes::new(),
                 mode,
+                existing_blob_id: None,
             })),
         };
         assert!(matches!(
-            change(put(0)).unwrap().edit,
+            change(put(0), ObjectFormat::Sha1).unwrap().edit,
             PathEdit::Put {
                 mode: FileMode::Regular,
                 ..
             }
         ));
-        change(put(42)).unwrap_err();
+        change(put(42), ObjectFormat::Sha1).unwrap_err();
+    }
+
+    #[test]
+    fn existing_blob_id_is_parsed_and_conflicts_with_content() {
+        let ok = WirePathChange {
+            path: "a".into(),
+            change: Some(path_change::Change::Put(PutFile {
+                content: bytes::Bytes::new(),
+                mode: WireFileMode::Executable as i32,
+                existing_blob_id: Some(ObjectId {
+                    hex: "b".repeat(40),
+                }),
+            })),
+        };
+        assert!(matches!(
+            change(ok, ObjectFormat::Sha1).unwrap().edit,
+            PathEdit::PutExisting {
+                mode: FileMode::Executable,
+                ..
+            }
+        ));
+
+        let both = WirePathChange {
+            path: "a".into(),
+            change: Some(path_change::Change::Put(PutFile {
+                content: bytes::Bytes::from_static(b"hi"),
+                mode: 0,
+                existing_blob_id: Some(ObjectId {
+                    hex: "b".repeat(40),
+                }),
+            })),
+        };
+        assert_eq!(
+            change(both, ObjectFormat::Sha1).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let zero = WirePathChange {
+            path: "a".into(),
+            change: Some(path_change::Change::Put(PutFile {
+                content: bytes::Bytes::new(),
+                mode: 0,
+                existing_blob_id: Some(ObjectId {
+                    hex: "0".repeat(40),
+                }),
+            })),
+        };
+        assert_eq!(
+            change(zero, ObjectFormat::Sha1).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
 
     #[test]

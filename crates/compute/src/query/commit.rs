@@ -71,6 +71,13 @@ pub(crate) enum PathEdit {
         /// What the file is.
         mode: FileMode,
     },
+    /// Reference an existing blob in this repository without uploading bytes.
+    PutExisting {
+        /// The object id of an existing blob in this repository.
+        blob: Oid,
+        /// What the file is.
+        mode: FileMode,
+    },
     /// Remove the file at the path, if there is one.
     Delete,
 }
@@ -237,6 +244,9 @@ fn edits(
                 PathEdit::Put {
                     mode: FileMode::Symlink,
                     ..
+                } | PathEdit::PutExisting {
+                    mode: FileMode::Symlink,
+                    ..
                 }
             );
             if let PathEdit::Put { content, .. } = &change.edit
@@ -341,6 +351,17 @@ async fn build(
                 mode: (*mode).into(),
                 blob: builder.add(Kind::Blob, content.clone())?,
             },
+            PathEdit::PutExisting { blob, mode } => {
+                if snap.lookup_kind(blob, Kind::Blob).is_none() {
+                    return Err(Error::Invalid(format!(
+                        "existing blob {blob} is not a blob in this repository"
+                    )));
+                }
+                Change::Put {
+                    mode: (*mode).into(),
+                    blob: *blob,
+                }
+            }
             PathEdit::Delete => Change::Delete,
         };
         resolved.push((edit.path.as_slice(), change));

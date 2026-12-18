@@ -90,10 +90,15 @@ message PathChange {
 }
 
 message PutFile {
-  // The bytes of the file, or the target of a symbolic link.
+  // The bytes of the file, or the target of a symbolic link. Must be empty
+  // when `existing_blob_id` is set.
   bytes content = 1;
   // Unspecified is a regular file.
   FileMode mode = 2;
+  // Optional existing blob id in this repository to reference directly instead
+  // of sending `content` inline. Must name an existing blob object in this
+  // repository, and `content` must be empty when set.
+  common.v1alpha1.ObjectId existing_blob_id = 3;
 }
 
 message DeleteFile {}
