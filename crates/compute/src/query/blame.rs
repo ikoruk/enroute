@@ -152,7 +152,7 @@ pub(crate) async fn blame_file(
             .get(index)
             .and_then(|entry| *entry)
             .ok_or_else(|| Error::Failed(anyhow!("blame lost the current path")))?;
-        if here_entry == parent_entry {
+        if here_entry.0 == parent_entry.0 {
             index += 1;
             continue;
         }
@@ -281,12 +281,20 @@ fn align_lines(lines: &mut [Line], older: &[u8], newer: &[u8], commit: Oid) {
             }
             OpKind::Equal | OpKind::Insert => {}
         }
-        while lines.get(next).is_some_and(|line| line.current < new_line) {
+        while lines
+            .get(next)
+            .is_some_and(|line| !line.pending() || line.current < new_line)
+        {
             next += 1;
         }
-        while let Some(line) = lines.get_mut(next)
-            && line.current == new_line
-        {
+        while let Some(line) = lines.get_mut(next) {
+            if !line.pending() {
+                next += 1;
+                continue;
+            }
+            if line.current != new_line {
+                break;
+            }
             map_line(line, op.kind, commit, old_line, new_line);
             next += 1;
         }
@@ -485,5 +493,48 @@ mod tests {
         assert!(matches!(error, Err(Error::Invalid(_))));
         let error = blame_file(&snap, tip, b"file.txt", 0, 0, 0, 2).await;
         assert!(matches!(error, Err(Error::Invalid(_))));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blame_skips_completed_lines_when_mapping_pending_lines() {
+        let work = tempfile::tempdir().unwrap();
+        run(
+            work.path(),
+            &["init", "-q", "-b", "main", "--object-format=sha1"],
+        );
+        write(work.path(), "file.txt", b"orig\n");
+        commit(work.path(), "original");
+        write(work.path(), "file.txt", b"orig\nsecond\n");
+        commit(work.path(), "add second");
+        write(
+            work.path(),
+            "file.txt",
+            b"new one\nnew two\nnew three\norig\nsecond\n",
+        );
+        commit(work.path(), "insert three at top");
+        let (_store, snap) = snapshot_of(work.path()).await;
+
+        let original = oid(work.path(), "main~2");
+        let second = oid(work.path(), "main~1");
+        let top = oid(work.path(), "main");
+        let blame = blame_file(&snap, top, b"file.txt", 0, 0, 0, 0)
+            .await
+            .unwrap();
+        let got: Vec<_> = blame
+            .ranges
+            .iter()
+            .map(|range| {
+                (
+                    range.start_line,
+                    range.line_count,
+                    range.commit_id,
+                    range.orig_start_line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![(1, 3, top, 1), (4, 1, original, 1), (5, 1, second, 2)]
+        );
     }
 }

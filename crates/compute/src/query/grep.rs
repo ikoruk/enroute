@@ -97,7 +97,7 @@ pub(crate) async fn grep_tree(
     let mut result = GrepResult::default();
     let lowercase_query = query.to_lowercase();
     let mut batches = files.into_iter().peekable();
-    while batches.peek().is_some() && result.matches.len() < total_limit {
+    while batches.peek().is_some() && !global_limit_dropped(&result, total_limit) {
         let batch = next_batch(&mut batches);
         let blobs = load_blobs(snap, &batch).await?;
         for file in batch {
@@ -117,16 +117,16 @@ pub(crate) async fn grep_tree(
             );
             result.truncated |= found.truncated;
             result.matches.extend(found.matches);
-            if result.matches.len() >= total_limit {
-                result.truncated = true;
+            if global_limit_dropped(&result, total_limit) {
                 break;
             }
         }
     }
-    if batches.peek().is_some() && result.matches.len() >= total_limit {
-        result.truncated = true;
-    }
     Ok(result)
+}
+
+fn global_limit_dropped(result: &GrepResult, total_limit: usize) -> bool {
+    result.matches.len() >= total_limit && result.truncated
 }
 
 fn normalize_prefix(prefix: &[u8]) -> Result<Vec<u8>, Error> {
@@ -195,6 +195,7 @@ fn scan_file(
         matches: Vec::new(),
         truncated: false,
     };
+    let per_file_limit = usize::try_from(file_limit).unwrap_or(usize::MAX);
     for (index, raw) in data.split_inclusive(|byte| *byte == b'\n').enumerate() {
         let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
@@ -203,17 +204,13 @@ fn scan_file(
         let Some((start, length)) = found else {
             continue;
         };
-        if out.matches.len() >= remaining {
+        if out.matches.len() >= per_file_limit || out.matches.len() >= remaining {
             out.truncated = true;
             break;
         }
         let line_number = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
         out.matches
             .push(format_match(&path, &text, line_number, start, length));
-        if out.matches.len() >= usize::try_from(file_limit).unwrap_or(usize::MAX) {
-            out.truncated = true;
-            break;
-        }
     }
     out
 }
@@ -425,5 +422,33 @@ mod tests {
         .unwrap();
         assert!(found.matches.is_empty());
         assert_eq!(found.files_scanned, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grep_truncates_only_when_an_extra_match_is_dropped() {
+        let work = tempfile::tempdir().unwrap();
+        fixture(work.path());
+        std::fs::write(work.path().join("exact.txt"), b"needle\nneedle\n").unwrap();
+        std::fs::write(work.path().join("extra.txt"), b"needle\nneedle\nneedle\n").unwrap();
+        assert_eq!(git(work.path(), &["add", "."]), Some(String::new()));
+        assert_eq!(
+            git(work.path(), &["commit", "-qm", "match limits"]),
+            Some(String::new())
+        );
+        let (_store, snap) = snapshot_of(work.path()).await;
+        let tip = tip(work.path());
+
+        for (limits, path, truncated) in [
+            (limits(2, 0), "exact.txt", false),
+            (limits(2, 0), "extra.txt", true),
+            (limits(0, 2), "exact.txt", false),
+            (limits(0, 2), "extra.txt", true),
+        ] {
+            let found = grep_tree(&snap, tip, "needle", false, path.as_bytes(), limits)
+                .await
+                .unwrap();
+            assert_eq!(found.matches.len(), 2, "{path}");
+            assert_eq!(found.truncated, truncated, "{path}");
+        }
     }
 }
