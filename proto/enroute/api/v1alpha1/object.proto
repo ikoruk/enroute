@@ -37,6 +37,18 @@ service ObjectService {
   // the compute node without streaming raw blobs over gRPC.
   rpc DiffPatch(DiffPatchRequest) returns (stream DiffPatchResponse);
 
+  // Attribute lines of a file at a commit to the commits that last changed them
+  // (`git blame`), computed in-process on the compute node.
+  rpc BlameFile(BlameFileRequest) returns (stream BlameFileResponse);
+
+  // Stream a compressed `.tar.gz` or `.zip` archive of a commit's tree (or a
+  // subtree of it) computed in-process on the compute node.
+  rpc ArchiveTree(ArchiveTreeRequest) returns (stream ArchiveTreeResponse);
+
+  // Search text blobs in a commit's tree in-process (`git grep`), returning
+  // matching lines without streaming full blobs over gRPC.
+  rpc GrepTree(GrepTreeRequest) returns (stream GrepTreeResponse);
+
   // Where two commits' histories last agreed — `git merge-base --all`.
   //
   // What a branch changed is read against the commit it left the other branch
@@ -505,4 +517,118 @@ message DiffPatchRequest {
 message DiffPatchResponse {
   // Raw Git unified diff patch bytes.
   bytes data = 1;
+}
+
+message BlameFileRequest {
+  common.v1alpha1.RepoKey repo = 1;
+  // Target commit. Set this or `revision`, not both.
+  common.v1alpha1.ObjectId commit_id = 2;
+  Revision revision = 3;
+  // Slash-separated path from the root of the tree (required).
+  string path = 4;
+  // Optional 1-based inclusive start line (0 starts at line 1).
+  uint32 start_line = 5;
+  // Optional 1-based inclusive end line (0 runs through EOF).
+  uint32 end_line = 6;
+  // Optional maximum number of commits to walk (0 defaults to 5,000).
+  uint32 max_commits = 7;
+  // Optional maximum decoded blob size (bytes) to blame (0 defaults to 8 MiB).
+  uint64 max_blob_bytes = 8;
+}
+
+message BlameRange {
+  // 1-based line number in the target file.
+  uint32 start_line = 1;
+  // Number of consecutive lines in this attributed range.
+  uint32 line_count = 2;
+  // Commit that introduced these lines.
+  common.v1alpha1.ObjectId commit_id = 3;
+  // 1-based line number in the originating commit's version of the file.
+  uint32 orig_start_line = 4;
+  // Path of the file in the originating commit.
+  string orig_path = 5;
+  // True when attribution stopped at `max_commits` rather than a root commit.
+  bool boundary = 6;
+}
+
+message BlameFileResponse {
+  // Blame ranges ordered by `start_line`.
+  repeated BlameRange ranges = 1;
+  // Deduplicated commit metadata for commits referenced by `ranges`.
+  repeated Commit commits = 2;
+  // On the first message, when the request named its commit by revision.
+  ResolvedRevision resolved = 3;
+  // Total lines in the target file.
+  uint32 total_lines = 4;
+  // True when history walking hit `max_commits`.
+  bool truncated = 5;
+}
+
+enum ArchiveFormat {
+  ARCHIVE_FORMAT_UNSPECIFIED = 0;
+  ARCHIVE_FORMAT_TAR_GZ = 1;
+  ARCHIVE_FORMAT_ZIP = 2;
+}
+
+message ArchiveTreeRequest {
+  common.v1alpha1.RepoKey repo = 1;
+  // Target commit or tree. Set this or `revision`, not both.
+  common.v1alpha1.ObjectId commit_id = 2;
+  Revision revision = 3;
+  // Archive encoding (`ARCHIVE_FORMAT_TAR_GZ` or `ARCHIVE_FORMAT_ZIP`).
+  ArchiveFormat format = 4;
+  // Optional top-level directory prefix added to every archived path (e.g.
+  // `repo-v1.0/`). Must not contain `..` or begin with `/`.
+  string prefix = 5;
+  // Optional subtree path to archive; empty archives the full tree.
+  string path = 6;
+  // Optional ceiling on total uncompressed blob bytes (0 defaults to 512 MiB).
+  uint64 max_uncompressed_bytes = 7;
+}
+
+message ArchiveTreeResponse {
+  // Chunk of encoded `.tar.gz` or `.zip` archive bytes.
+  bytes data = 1;
+  // On the first message, when the request named its commit by revision.
+  ResolvedRevision resolved = 2;
+}
+
+message GrepTreeRequest {
+  common.v1alpha1.RepoKey repo = 1;
+  // Target commit or tree. Set this or `revision`, not both.
+  common.v1alpha1.ObjectId commit_id = 2;
+  Revision revision = 3;
+  // Non-empty search pattern.
+  string query = 4;
+  // Case-insensitive matching when true.
+  bool case_insensitive = 5;
+  // Optional directory or file prefix filter (slash-separated, relative to root).
+  string path_prefix = 6;
+  // Optional cap on total returned matches (0 defaults to 500).
+  uint32 max_matches = 7;
+  // Optional cap on matches returned per file (0 defaults to 20).
+  uint32 max_matches_per_file = 8;
+  // Optional ceiling on decoded blob size scanned (0 defaults to 1 MiB).
+  uint64 max_blob_bytes = 9;
+}
+
+message GrepMatch {
+  string path = 1;
+  // 1-based line number.
+  uint32 line_number = 2;
+  // Matched line text (UTF-8 lossy, trailing newline stripped).
+  string line = 3;
+  // 1-based byte offset of the first match on `line`.
+  uint32 column = 4;
+  // Byte length of the matched substring on `line`.
+  uint32 match_length = 5;
+}
+
+message GrepTreeResponse {
+  repeated GrepMatch matches = 1;
+  bool truncated = 2;
+  // On the first message, when the request named its commit by revision.
+  ResolvedRevision resolved = 3;
+  // On the final message: total text blobs scanned.
+  uint32 files_scanned = 4;
 }
