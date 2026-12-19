@@ -10,7 +10,10 @@
 //! - Merge bases from one push are ordered by object id, not by the order
 //!   the push numbered them in (bases from different pushes keep push order).
 
+mod archive;
+mod blame;
 mod commit;
+mod grep;
 mod patch;
 mod refs;
 mod renames;
@@ -32,7 +35,10 @@ use crate::repo::machine::peel as read_peeled;
 use crate::repo::serve::{FetchArgs, Plan, Sink, plan, write_pack};
 use crate::repo::view::{DenseId, Snapshot};
 
+pub(crate) use self::archive::{ArchiveFormat, archive_tree};
+pub(crate) use self::blame::blame_file;
 pub(crate) use self::commit::{Expected, FileMode, NewCommit, PathChange, PathEdit, create_commit};
+pub(crate) use self::grep::{GrepLimits, grep_tree};
 pub(crate) use self::patch::diff_patch;
 pub(crate) use self::refs::RefView;
 pub(crate) use self::renames::Similarity;
@@ -84,6 +90,8 @@ pub enum Error {
     /// Other writers kept moving what the call changes: "the branch" or
     /// "the refs".
     Contended(&'static str),
+    /// The answer exceeds a resource ceiling named by the request.
+    Exhausted(String),
     /// Storage or the ledger failed, or disagreed with itself.
     Failed(anyhow::Error),
 }
@@ -98,7 +106,7 @@ impl fmt::Display for Error {
             }
             Error::NoPath(path) => write!(f, "no path {path}"),
             Error::NoRevision(rev) => write!(f, "no revision {rev}"),
-            Error::Invalid(why) | Error::Moved(why) => f.write_str(why),
+            Error::Invalid(why) | Error::Moved(why) | Error::Exhausted(why) => f.write_str(why),
             Error::Contended(what) => write!(f, "other writers kept moving {what}"),
             Error::Failed(e) => write!(f, "{e:#}"),
         }
@@ -451,6 +459,73 @@ pub(crate) struct TreeItem {
     pub mode: u32,
     /// A blob's decoded size; zero for anything else.
     pub size: u64,
+}
+
+/// A regular file, executable or symbolic link below a tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BlobItem {
+    /// Path from the walk's root, in git's raw bytes.
+    pub path: Vec<u8>,
+    /// The blob's id.
+    pub oid: Oid,
+    /// Git's mode for the entry.
+    pub mode: u32,
+    /// The blob's decoded size from the object index.
+    pub size: u64,
+}
+
+/// Every blob below `root`, sorted by its raw slash-separated path.
+async fn walk_blobs(snap: &Arc<Snapshot>, root: Oid) -> Result<Vec<BlobItem>, Error> {
+    let mut pending = vec![(root, Vec::new())];
+    let mut files = Vec::new();
+    while let Some((tree, prefix)) = pending.pop() {
+        let (kind, data) = get_object(snap, tree).await?;
+        if kind != Kind::Tree {
+            return Err(Error::WrongKind {
+                oid: tree,
+                kind,
+                role: "a recursive walk starts at a tree",
+            });
+        }
+        for entry in tree_entries(snap.format(), &data) {
+            let entry = entry?;
+            let path = join(&prefix, entry.name);
+            if entry.mode.is_tree() {
+                pending.push((entry.oid, path));
+            } else if entry.mode.kind() == Some(Kind::Blob) {
+                let size = snap
+                    .lookup_kind(&entry.oid, Kind::Blob)
+                    .map_or(0, |d| snap.size(d));
+                files.push(BlobItem {
+                    path,
+                    oid: entry.oid,
+                    mode: entry.mode.0,
+                    size,
+                });
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// Read each blob in `files` once, keyed by object id.
+async fn load_blobs(
+    snap: &Arc<Snapshot>,
+    files: &[BlobItem],
+) -> Result<HashMap<Oid, Arc<Vec<u8>>>, Error> {
+    let ids = files
+        .iter()
+        .map(|file| {
+            snap.lookup_kind(&file.oid, Kind::Blob)
+                .ok_or(Error::Missing(file.oid))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let loaded = snap.load_many(unique(ids)).await?;
+    Ok(loaded
+        .into_iter()
+        .map(|(d, data)| (snap.oid(d), data))
+        .collect())
 }
 
 /// Which part of a tree a listing covers.

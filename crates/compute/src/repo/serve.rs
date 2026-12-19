@@ -580,45 +580,52 @@ fn order_bases_before_deltas(objects: &mut Vec<Planned>) {
         return;
     }
 
-    let index_of: HashMap<DenseId, usize> = objects
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.d, i))
-        .collect();
+    let index_of: HashMap<DenseId, usize> =
+        objects.iter().enumerate().map(|(i, p)| (p.d, i)).collect();
     // 0 = unvisited, 1 = on active chain, 2 = emitted.
     let mut state = vec![0u8; objects.len()];
     let mut ordered = Vec::with_capacity(objects.len());
     let mut chain = Vec::new();
 
     for start in 0..objects.len() {
-        if state[start] == 2 {
+        if state.get(start) == Some(&2) {
             continue;
         }
         let mut cur = start;
-        loop {
-            state[cur] = 1;
+        while let Some(slot) = state.get_mut(cur) {
+            *slot = 1;
             chain.push(cur);
-            let Some(base) = effective_base(&objects[cur]) else {
+            let Some(base) = objects.get(cur).and_then(effective_base) else {
                 break;
             };
             let Some(&base_idx) = index_of.get(&base) else {
                 break;
             };
-            match state[base_idx] {
+            match state.get(base_idx).copied().unwrap_or(2) {
                 0 => cur = base_idx,
                 1 => {
-                    objects[cur].emit = Emit::Whole;
+                    mark_whole(objects, cur);
                     break;
                 }
                 _ => break,
             }
         }
         while let Some(idx) = chain.pop() {
-            state[idx] = 2;
-            ordered.push(objects[idx]);
+            if let Some(slot) = state.get_mut(idx) {
+                *slot = 2;
+            }
+            if let Some(object) = objects.get(idx).copied() {
+                ordered.push(object);
+            }
         }
     }
     *objects = ordered;
+}
+
+fn mark_whole(objects: &mut [Planned], index: usize) {
+    if let Some(object) = objects.get_mut(index) {
+        object.emit = Emit::Whole;
+    }
 }
 
 /// Objects per window: re-encoding within a window runs in parallel, and

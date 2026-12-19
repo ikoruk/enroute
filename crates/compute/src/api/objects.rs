@@ -6,12 +6,14 @@ use tonic::{Request, Response, Status};
 
 use enroute_api::api::v1alpha1::object_service_server::ObjectService;
 use enroute_api::api::v1alpha1::{
-    BatchObjectHeader, Commit, DiffCommitRequest, DiffCommitResponse, DiffPatchRequest,
+    ArchiveFormat, ArchiveTreeRequest, ArchiveTreeResponse, BatchObjectHeader, BlameFileRequest,
+    BlameFileResponse, BlameRange, Commit, DiffCommitRequest, DiffCommitResponse, DiffPatchRequest,
     DiffPatchResponse, FileChange, FileMode, FindMergeBasesRequest, FindMergeBasesResponse,
-    GetObjectRequest, GetObjectResponse, GetObjectsRequest, GetObjectsResponse, Identity,
-    ListCommitsRequest, ListCommitsResponse, ListTreeRequest, ListTreeResponse, ObjectHeader,
-    ObjectKind, ResolvedRevision, Revision, StatObject, StatObjectsRequest, StatObjectsResponse,
-    TreeEntry, get_object_response, get_objects_response,
+    GetObjectRequest, GetObjectResponse, GetObjectsRequest, GetObjectsResponse, GrepMatch,
+    GrepTreeRequest, GrepTreeResponse, Identity, ListCommitsRequest, ListCommitsResponse,
+    ListTreeRequest, ListTreeResponse, ObjectHeader, ObjectKind, ResolvedRevision, Revision,
+    StatObject, StatObjectsRequest, StatObjectsResponse, TreeEntry, get_object_response,
+    get_objects_response,
 };
 use enroute_api::common::v1alpha1::ObjectId as WireObjectId;
 
@@ -39,6 +41,12 @@ const STAT_OBJECTS_LIMIT: usize = 10_000;
 
 /// How many changed paths go in one message.
 const DIFF_BATCH_CHANGES: usize = 1_000;
+
+/// How many blame ranges go in one message.
+const BLAME_BATCH_RANGES: usize = 1_000;
+
+/// How many grep matches go in one message.
+const GREP_BATCH_MATCHES: usize = 1_000;
 
 /// What a tree entry of `kind` and git's `mode` is as a file: a symbolic
 /// link, an executable when the owner may run it, as git checks one out, or
@@ -138,6 +146,24 @@ fn object_kind(kind: Kind) -> ObjectKind {
     }
 }
 
+fn wire_commit(commit: &query::CommitDetails) -> Commit {
+    let identity = |who: &query::Identity| Identity {
+        name: lossy(&who.name),
+        email: lossy(&who.email),
+        timestamp: Some(wire_time(who.seconds)),
+        utc_offset_seconds: who.offset_seconds,
+    };
+    Commit {
+        commit_id: Some(wire_oid(commit.id)),
+        parent_commit_ids: commit.parents.iter().copied().map(wire_oid).collect(),
+        tree_id: Some(wire_oid(commit.tree)),
+        author: Some(identity(&commit.author)),
+        committer: Some(identity(&commit.committer)),
+        summary: lossy(&commit.summary),
+        body: lossy(&commit.body),
+    }
+}
+
 #[tonic::async_trait]
 impl ObjectService for Api {
     type GetObjectStream = ResponseStream<GetObjectResponse>;
@@ -146,6 +172,9 @@ impl ObjectService for Api {
     type ListCommitsStream = ResponseStream<ListCommitsResponse>;
     type DiffCommitStream = ResponseStream<DiffCommitResponse>;
     type DiffPatchStream = ResponseStream<DiffPatchResponse>;
+    type BlameFileStream = ResponseStream<BlameFileResponse>;
+    type ArchiveTreeStream = ResponseStream<ArchiveTreeResponse>;
+    type GrepTreeStream = ResponseStream<GrepTreeResponse>;
 
     #[tracing::instrument(name = "enroute::grpc::get_object", skip(self, request))]
     async fn get_object(
@@ -378,26 +407,8 @@ impl ObjectService for Api {
             )
         };
         let page = query::list_commits(&snap, tip, request.limit, request.path.as_bytes()).await?;
-        let identity = |who: &query::Identity| Identity {
-            name: lossy(&who.name),
-            email: lossy(&who.email),
-            timestamp: Some(wire_time(who.seconds)),
-            utc_offset_seconds: who.offset_seconds,
-        };
         let response = ListCommitsResponse {
-            commits: page
-                .commits
-                .iter()
-                .map(|commit| Commit {
-                    commit_id: Some(wire_oid(commit.id)),
-                    parent_commit_ids: commit.parents.iter().copied().map(wire_oid).collect(),
-                    tree_id: Some(wire_oid(commit.tree)),
-                    author: Some(identity(&commit.author)),
-                    committer: Some(identity(&commit.committer)),
-                    summary: lossy(&commit.summary),
-                    body: lossy(&commit.body),
-                })
-                .collect(),
+            commits: page.commits.iter().map(wire_commit).collect(),
             next_page_token: page.next.map_or_default(|oid| oid.to_hex()),
             resolved,
         };
@@ -527,6 +538,168 @@ impl ObjectService for Api {
             chunks.push(DiffPatchResponse { data: piece });
         }
         Ok(Response::new(streamed(chunks)))
+    }
+
+    #[tracing::instrument(name = "enroute::grpc::blame_file", skip(self, request))]
+    async fn blame_file(
+        &self,
+        request: Request<BlameFileRequest>,
+    ) -> Result<Response<Self::BlameFileStream>, Status> {
+        let request = request.into_inner();
+        let (_, snap) = self.snapshot(request.repo.as_ref()).await?;
+        let (commit, resolved) = required(
+            &snap,
+            request.commit_id.as_ref(),
+            request.revision.as_ref(),
+            "commit_id",
+            true,
+        )
+        .await?;
+        let blame = query::blame_file(
+            &snap,
+            commit,
+            request.path.as_bytes(),
+            request.start_line,
+            request.end_line,
+            request.max_commits,
+            request.max_blob_bytes,
+        )
+        .await?;
+        let mut batches: Vec<BlameFileResponse> = blame
+            .ranges
+            .chunks(BLAME_BATCH_RANGES)
+            .map(|ranges| BlameFileResponse {
+                ranges: ranges
+                    .iter()
+                    .map(|range| BlameRange {
+                        start_line: range.start_line,
+                        line_count: range.line_count,
+                        commit_id: Some(wire_oid(range.commit_id)),
+                        orig_start_line: range.orig_start_line,
+                        orig_path: lossy(&range.orig_path),
+                        boundary: range.boundary,
+                    })
+                    .collect(),
+                ..BlameFileResponse::default()
+            })
+            .collect();
+        if batches.is_empty() {
+            batches.push(BlameFileResponse::default());
+        }
+        if let Some(first) = batches.first_mut() {
+            first.resolved = resolved;
+            first.total_lines = blame.total_lines;
+            first.commits = blame.commits.iter().map(wire_commit).collect();
+        }
+        if let Some(last) = batches.last_mut() {
+            last.truncated = blame.truncated;
+        }
+        Ok(Response::new(streamed(batches)))
+    }
+
+    #[tracing::instrument(name = "enroute::grpc::archive_tree", skip(self, request))]
+    async fn archive_tree(
+        &self,
+        request: Request<ArchiveTreeRequest>,
+    ) -> Result<Response<Self::ArchiveTreeStream>, Status> {
+        let request = request.into_inner();
+        let (_, snap) = self.snapshot(request.repo.as_ref()).await?;
+        let (start, resolved) = required(
+            &snap,
+            request.commit_id.as_ref(),
+            request.revision.as_ref(),
+            "commit_id",
+            true,
+        )
+        .await?;
+        let format = match ArchiveFormat::try_from(request.format) {
+            Ok(ArchiveFormat::TarGz) => query::ArchiveFormat::TarGz,
+            Ok(ArchiveFormat::Zip) => query::ArchiveFormat::Zip,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "format must be ARCHIVE_FORMAT_TAR_GZ or ARCHIVE_FORMAT_ZIP",
+                ));
+            }
+        };
+        let rx = query::archive_tree(
+            &snap,
+            start,
+            format,
+            request.prefix.into_bytes(),
+            request.path.as_bytes(),
+            request.max_uncompressed_bytes,
+        )
+        .await?;
+        let stream = futures::stream::unfold((rx, resolved), |(mut rx, mut resolved)| async move {
+            rx.recv().await.map(|item| {
+                let response = item
+                    .map(|data| ArchiveTreeResponse {
+                        data,
+                        resolved: resolved.take(),
+                    })
+                    .map_err(Status::from);
+                (response, (rx, resolved))
+            })
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    #[tracing::instrument(name = "enroute::grpc::grep_tree", skip(self, request))]
+    async fn grep_tree(
+        &self,
+        request: Request<GrepTreeRequest>,
+    ) -> Result<Response<Self::GrepTreeStream>, Status> {
+        let request = request.into_inner();
+        let (_, snap) = self.snapshot(request.repo.as_ref()).await?;
+        let (start, resolved) = required(
+            &snap,
+            request.commit_id.as_ref(),
+            request.revision.as_ref(),
+            "commit_id",
+            true,
+        )
+        .await?;
+        let found = query::grep_tree(
+            &snap,
+            start,
+            &request.query,
+            request.case_insensitive,
+            request.path_prefix.as_bytes(),
+            query::GrepLimits {
+                matches: request.max_matches,
+                per_file: request.max_matches_per_file,
+                blob_bytes: request.max_blob_bytes,
+            },
+        )
+        .await?;
+        let mut batches: Vec<GrepTreeResponse> = found
+            .matches
+            .chunks(GREP_BATCH_MATCHES)
+            .map(|matches| GrepTreeResponse {
+                matches: matches
+                    .iter()
+                    .map(|found| GrepMatch {
+                        path: found.path.clone(),
+                        line_number: found.line_number,
+                        line: found.line.clone(),
+                        column: found.column,
+                        match_length: found.match_length,
+                    })
+                    .collect(),
+                ..GrepTreeResponse::default()
+            })
+            .collect();
+        if batches.is_empty() {
+            batches.push(GrepTreeResponse::default());
+        }
+        if let Some(first) = batches.first_mut() {
+            first.resolved = resolved;
+        }
+        if let Some(last) = batches.last_mut() {
+            last.files_scanned = found.files_scanned;
+            last.truncated = found.truncated;
+        }
+        Ok(Response::new(streamed(batches)))
     }
 
     #[tracing::instrument(name = "enroute::grpc::find_merge_bases", skip(self, request))]

@@ -94,7 +94,7 @@ fn short_oid(entry: Option<ChangedEntry>) -> String {
     match entry {
         Some(e) => {
             let hex = e.oid.to_hex();
-            hex[..hex.len().min(7)].to_string()
+            hex.get(..hex.len().min(7)).unwrap_or(&hex).to_string()
         }
         None => "0000000".to_string(),
     }
@@ -102,7 +102,7 @@ fn short_oid(entry: Option<ChangedEntry>) -> String {
 
 fn is_binary(data: &[u8]) -> bool {
     let limit = data.len().min(8000);
-    data[..limit].contains(&0)
+    data.get(..limit).unwrap_or_default().contains(&0)
 }
 
 fn format_patch(
@@ -124,33 +124,8 @@ fn format_patch(
         let old_mode = ch.old.map_or("100644", git_mode_str);
         let new_mode = ch.new.map_or("100644", git_mode_str);
 
-        match (ch.old, ch.new) {
-            (None, Some(_)) => {
-                let _ = writeln!(out_str(&mut out), "new file mode {new_mode}");
-            }
-            (Some(_), None) => {
-                let _ = writeln!(out_str(&mut out), "deleted file mode {old_mode}");
-            }
-            (Some(_), Some(_)) => {
-                if ch.old_path.is_some() {
-                    let _ = writeln!(
-                        out_str(&mut out),
-                        "similarity index {}%",
-                        ch.similarity_percent
-                    );
-                    out.extend_from_slice(b"rename from ");
-                    out.extend_from_slice(old_path);
-                    out.push(b'\n');
-                    out.extend_from_slice(b"rename to ");
-                    out.extend_from_slice(new_path);
-                    out.push(b'\n');
-                }
-                if old_mode != new_mode {
-                    let _ = writeln!(out_str(&mut out), "old mode {old_mode}");
-                    let _ = writeln!(out_str(&mut out), "new mode {new_mode}");
-                }
-            }
-            (None, None) => continue,
+        if !write_change_kind(&mut out, ch, old_path, new_path, old_mode, new_mode) {
+            continue;
         }
 
         if let (Some(old), Some(new)) = (ch.old, ch.new)
@@ -223,6 +198,45 @@ fn format_patch(
     out
 }
 
+fn write_change_kind(
+    out: &mut Vec<u8>,
+    change: &FileChange,
+    old_path: &[u8],
+    new_path: &[u8],
+    old_mode: &str,
+    new_mode: &str,
+) -> bool {
+    match (change.old, change.new) {
+        (None, Some(_)) => {
+            let _written = writeln!(out_str(out), "new file mode {new_mode}");
+        }
+        (Some(_), None) => {
+            let _written = writeln!(out_str(out), "deleted file mode {old_mode}");
+        }
+        (Some(_), Some(_)) => {
+            if change.old_path.is_some() {
+                let _written = writeln!(
+                    out_str(out),
+                    "similarity index {}%",
+                    change.similarity_percent
+                );
+                out.extend_from_slice(b"rename from ");
+                out.extend_from_slice(old_path);
+                out.push(b'\n');
+                out.extend_from_slice(b"rename to ");
+                out.extend_from_slice(new_path);
+                out.push(b'\n');
+            }
+            if old_mode != new_mode {
+                let _written = writeln!(out_str(out), "old mode {old_mode}");
+                let _written = writeln!(out_str(out), "new mode {new_mode}");
+            }
+        }
+        (None, None) => return false,
+    }
+    true
+}
+
 /// Helper adapter to format ASCII headers directly into a `Vec<u8>`.
 struct ByteFmt<'a>(&'a mut Vec<u8>);
 
@@ -238,15 +252,15 @@ fn out_str(buf: &mut Vec<u8>) -> ByteFmt<'_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpKind {
+pub(super) enum OpKind {
     Equal,
     Delete,
     Insert,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DiffOp<'a> {
-    kind: OpKind,
+pub(super) struct DiffOp<'a> {
+    pub(super) kind: OpKind,
     line: &'a [u8],
 }
 
@@ -258,12 +272,12 @@ fn split_lines_preserve(data: &[u8]) -> Vec<&[u8]> {
     let mut start = 0;
     for (i, &b) in data.iter().enumerate() {
         if b == b'\n' {
-            lines.push(&data[start..=i]);
+            lines.push(data.get(start..=i).unwrap_or_default());
             start = i + 1;
         }
     }
     if start < data.len() {
-        lines.push(&data[start..]);
+        lines.push(data.get(start..).unwrap_or_default());
     }
     lines
 }
@@ -298,7 +312,7 @@ fn write_unified_hunks(out: &mut Vec<u8>, old_bytes: &[u8], new_bytes: &[u8], co
 
     for (start, end) in hunks {
         while pos < start {
-            match ops[pos].kind {
+            match ops.get(pos).map_or(OpKind::Equal, |op| op.kind) {
                 OpKind::Equal => {
                     old_line += 1;
                     new_line += 1;
@@ -310,7 +324,7 @@ fn write_unified_hunks(out: &mut Vec<u8>, old_bytes: &[u8], new_bytes: &[u8], co
         }
         let mut old_count = 0usize;
         let mut new_count = 0usize;
-        for op in &ops[start..end] {
+        for op in ops.get(start..end).unwrap_or_default() {
             if op.kind != OpKind::Insert {
                 old_count += 1;
             }
@@ -320,11 +334,11 @@ fn write_unified_hunks(out: &mut Vec<u8>, old_bytes: &[u8], new_bytes: &[u8], co
         }
         let old_start = if old_count == 0 { 0 } else { old_line };
         let new_start = if new_count == 0 { 0 } else { new_line };
-        let _ = writeln!(
+        let _written = writeln!(
             out_str(out),
             "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
         );
-        for op in &ops[start..end] {
+        for op in ops.get(start..end).unwrap_or_default() {
             let prefix = match op.kind {
                 OpKind::Equal => b' ',
                 OpKind::Delete => b'-',
@@ -340,47 +354,66 @@ fn write_unified_hunks(out: &mut Vec<u8>, old_bytes: &[u8], new_bytes: &[u8], co
 }
 
 /// Line-level shortest edit script using common-affix trimming + Myers O(ND).
-fn diff_lines<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
-    let mut prefix = 0;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < a.len() - prefix
-        && suffix < b.len() - prefix
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
+pub(super) fn diff_lines<'a>(old: &[&'a [u8]], new: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
+    diff_lines_with_limit(old, new, MYERS_MAX_D)
+}
 
-    let mut ops = Vec::with_capacity(a.len() + b.len());
-    for &line in &a[..prefix] {
-        ops.push(DiffOp {
-            kind: OpKind::Equal,
-            line,
-        });
-    }
-    let am = &a[prefix..a.len() - suffix];
-    let bm = &b[prefix..b.len() - suffix];
-    ops.extend(myers_diff(am, bm));
-    for &line in &a[a.len() - suffix..] {
-        ops.push(DiffOp {
-            kind: OpKind::Equal,
-            line,
-        });
-    }
+/// A complete line alignment, for blame where a replacement fallback would
+/// misattribute unchanged lines rather than merely enlarge a patch.
+pub(super) fn diff_lines_complete<'a>(old: &[&'a [u8]], new: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
+    diff_lines_with_limit(old, new, usize::MAX)
+}
+
+fn diff_lines_with_limit<'a>(
+    old: &[&'a [u8]],
+    new: &[&'a [u8]],
+    distance_limit: usize,
+) -> Vec<DiffOp<'a>> {
+    let prefix = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let suffix = old
+        .iter()
+        .skip(prefix)
+        .rev()
+        .zip(new.iter().skip(prefix).rev())
+        .take_while(|(left, right)| left == right)
+        .count();
+
+    let mut ops = Vec::with_capacity(old.len() + new.len());
+    ops.extend(equal_lines(old.get(..prefix).unwrap_or_default()));
+    let old_middle = old
+        .get(prefix..old.len().saturating_sub(suffix))
+        .unwrap_or_default();
+    let new_middle = new
+        .get(prefix..new.len().saturating_sub(suffix))
+        .unwrap_or_default();
+    ops.extend(myers_diff(old_middle, new_middle, distance_limit));
+    ops.extend(equal_lines(
+        old.get(old.len().saturating_sub(suffix)..)
+            .unwrap_or_default(),
+    ));
     ops
 }
 
-fn replace_all<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
-    let mut ops = Vec::with_capacity(a.len() + b.len());
-    for &line in a {
+fn equal_lines<'a, 'lines>(lines: &'lines [&'a [u8]]) -> impl Iterator<Item = DiffOp<'a>> + 'lines {
+    lines.iter().map(|line| DiffOp {
+        kind: OpKind::Equal,
+        line,
+    })
+}
+
+fn replace_all<'a>(old: &[&'a [u8]], new: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
+    let mut ops = Vec::with_capacity(old.len() + new.len());
+    for &line in old {
         ops.push(DiffOp {
             kind: OpKind::Delete,
             line,
         });
     }
-    for &line in b {
+    for &line in new {
         ops.push(DiffOp {
             kind: OpKind::Insert,
             line,
@@ -389,102 +422,145 @@ fn replace_all<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
     ops
 }
 
-fn myers_diff<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
-    let n = a.len();
-    let m = b.len();
-    if n == 0 || m == 0 {
-        return replace_all(a, b);
+fn vector_at(vector: &[usize], index: usize) -> Option<usize> {
+    vector.get(index).copied()
+}
+
+fn myers_diff<'a>(old: &[&'a [u8]], new: &[&'a [u8]], distance_limit: usize) -> Vec<DiffOp<'a>> {
+    if old.is_empty() || new.is_empty() {
+        return replace_all(old, new);
     }
+    let max_distance = old.len().saturating_add(new.len()).min(distance_limit);
+    let offset = max_distance.saturating_add(1);
+    let width = offset.saturating_mul(2).saturating_add(1);
+    let mut furthest = vec![0usize; width];
+    let mut trace = Vec::with_capacity(max_distance.saturating_add(1));
 
-    let max_d = (n + m).min(MYERS_MAX_D);
-    let offset = max_d + 1;
-    let width = 2 * offset + 1;
-    let mut v = vec![0usize; width];
-    let mut trace: Vec<Vec<usize>> = Vec::with_capacity(max_d + 1);
-
-    for d in 0..=max_d {
-        trace.push(v.clone());
-        let d_isize = isize::try_from(d).unwrap_or(isize::MAX);
-        let offset_isize = isize::try_from(offset).unwrap_or(isize::MAX);
-        let mut k = -d_isize;
-        while k <= d_isize {
-            let ki = usize::try_from(k + offset_isize).unwrap_or(0);
-            let mut x = if k == -d_isize || (k != d_isize && v[ki - 1] < v[ki + 1]) {
-                v[ki + 1]
-            } else {
-                v[ki - 1] + 1
+    for distance in 0..=max_distance {
+        trace.push(furthest.clone());
+        let signed_distance = isize::try_from(distance).unwrap_or(isize::MAX);
+        let signed_offset = isize::try_from(offset).unwrap_or(isize::MAX);
+        let mut diagonal = -signed_distance;
+        while diagonal <= signed_distance {
+            let Some(index) = usize::try_from(diagonal + signed_offset).ok() else {
+                return replace_all(old, new);
             };
-            let mut y = usize::try_from(isize::try_from(x).unwrap_or(0) - k).unwrap_or(0);
-            while x < n && y < m && a[x] == b[y] {
-                x += 1;
-                y += 1;
+            let (Some(left), Some(right)) = (
+                index.checked_sub(1).and_then(|i| vector_at(&furthest, i)),
+                vector_at(&furthest, index.saturating_add(1)),
+            ) else {
+                return replace_all(old, new);
+            };
+            let mut old_at =
+                if diagonal == -signed_distance || (diagonal != signed_distance && left < right) {
+                    right
+                } else {
+                    left.saturating_add(1)
+                };
+            let mut new_at =
+                usize::try_from(isize::try_from(old_at).unwrap_or(isize::MAX) - diagonal)
+                    .unwrap_or(0);
+            while old.get(old_at) == new.get(new_at) && old_at < old.len() && new_at < new.len() {
+                old_at += 1;
+                new_at += 1;
             }
-            v[ki] = x;
-            if x >= n && y >= m {
-                return backtrack(a, b, &trace, d, offset);
+            let Some(slot) = furthest.get_mut(index) else {
+                return replace_all(old, new);
+            };
+            *slot = old_at;
+            if old_at >= old.len() && new_at >= new.len() {
+                return backtrack(old, new, &trace, distance, offset);
             }
-            k += 2;
+            diagonal += 2;
         }
     }
-
-    replace_all(a, b)
+    replace_all(old, new)
 }
 
 fn backtrack<'a>(
-    a: &[&'a [u8]],
-    b: &[&'a [u8]],
+    old: &[&'a [u8]],
+    new: &[&'a [u8]],
     trace: &[Vec<usize>],
-    d: usize,
+    distance: usize,
     offset: usize,
 ) -> Vec<DiffOp<'a>> {
-    let mut ops = Vec::with_capacity(a.len() + b.len());
-    let mut x = a.len();
-    let mut y = b.len();
-    let offset_isize = isize::try_from(offset).unwrap_or(0);
+    let mut ops = Vec::with_capacity(old.len() + new.len());
+    let mut old_at = old.len();
+    let mut new_at = new.len();
+    let signed_offset = isize::try_from(offset).unwrap_or(0);
 
-    for step in (1..=d).rev() {
-        let prev = &trace[step];
-        let step_isize = isize::try_from(step).unwrap_or(0);
-        let k = isize::try_from(x).unwrap_or(0) - isize::try_from(y).unwrap_or(0);
-        let ki = usize::try_from(k + offset_isize).unwrap_or(0);
-        let prev_k = if k == -step_isize || (k != step_isize && prev[ki - 1] < prev[ki + 1]) {
-            k + 1
-        } else {
-            k - 1
+    for step in (1..=distance).rev() {
+        let Some(previous) = trace.get(step) else {
+            return replace_all(old, new);
         };
-        let prev_ki = usize::try_from(prev_k + offset_isize).unwrap_or(0);
-        let prev_x = prev[prev_ki];
-        let prev_y = usize::try_from(isize::try_from(prev_x).unwrap_or(0) - prev_k).unwrap_or(0);
+        let signed_step = isize::try_from(step).unwrap_or(0);
+        let diagonal = isize::try_from(old_at).unwrap_or(0) - isize::try_from(new_at).unwrap_or(0);
+        let Some(index) = usize::try_from(diagonal + signed_offset).ok() else {
+            return replace_all(old, new);
+        };
+        let (Some(left), Some(right)) = (
+            index.checked_sub(1).and_then(|i| vector_at(previous, i)),
+            vector_at(previous, index.saturating_add(1)),
+        ) else {
+            return replace_all(old, new);
+        };
+        let previous_diagonal =
+            if diagonal == -signed_step || (diagonal != signed_step && left < right) {
+                diagonal + 1
+            } else {
+                diagonal - 1
+            };
+        let Some(previous_index) = usize::try_from(previous_diagonal + signed_offset).ok() else {
+            return replace_all(old, new);
+        };
+        let Some(previous_old) = vector_at(previous, previous_index) else {
+            return replace_all(old, new);
+        };
+        let previous_new =
+            usize::try_from(isize::try_from(previous_old).unwrap_or(0) - previous_diagonal)
+                .unwrap_or(0);
 
-        while x > prev_x && y > prev_y {
-            x -= 1;
-            y -= 1;
+        while old_at > previous_old && new_at > previous_new {
+            old_at -= 1;
+            new_at -= 1;
+            let Some(line) = old.get(old_at) else {
+                return replace_all(old, new);
+            };
             ops.push(DiffOp {
                 kind: OpKind::Equal,
-                line: a[x],
+                line,
             });
         }
-        if x == prev_x {
-            y -= 1;
+        if old_at == previous_old {
+            new_at = new_at.saturating_sub(1);
+            let Some(line) = new.get(new_at) else {
+                return replace_all(old, new);
+            };
             ops.push(DiffOp {
                 kind: OpKind::Insert,
-                line: b[y],
+                line,
             });
         } else {
-            x -= 1;
+            old_at = old_at.saturating_sub(1);
+            let Some(line) = old.get(old_at) else {
+                return replace_all(old, new);
+            };
             ops.push(DiffOp {
                 kind: OpKind::Delete,
-                line: a[x],
+                line,
             });
         }
     }
 
-    while x > 0 && y > 0 {
-        x -= 1;
-        y -= 1;
+    while old_at > 0 && new_at > 0 {
+        old_at -= 1;
+        new_at -= 1;
+        let Some(line) = old.get(old_at) else {
+            return replace_all(old, new);
+        };
         ops.push(DiffOp {
             kind: OpKind::Equal,
-            line: a[x],
+            line,
         });
     }
     ops.reverse();
@@ -495,50 +571,95 @@ fn backtrack<'a>(
 mod tests {
     use super::*;
 
+    fn reconstruct<'a>(ops: &[DiffOp<'a>]) -> (Vec<&'a [u8]>, Vec<&'a [u8]>, usize) {
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        let mut edits = 0usize;
+        for op in ops {
+            if op.kind != OpKind::Insert {
+                old.push(op.line);
+            }
+            if op.kind != OpKind::Delete {
+                new.push(op.line);
+            }
+            if op.kind != OpKind::Equal {
+                edits += 1;
+            }
+        }
+        (old, new, edits)
+    }
+
+    fn lcs_length(old: &[&[u8]], new: &[&[u8]]) -> usize {
+        fn inner(
+            old: &[&[u8]],
+            new: &[&[u8]],
+            old_at: usize,
+            new_at: usize,
+            memo: &mut HashMap<(usize, usize), usize>,
+        ) -> usize {
+            if old_at == old.len() || new_at == new.len() {
+                return 0;
+            }
+            let key = (old_at, new_at);
+            if let Some(length) = memo.get(&key) {
+                return *length;
+            }
+            let length = if old.get(old_at) == new.get(new_at) {
+                1 + inner(old, new, old_at + 1, new_at + 1, memo)
+            } else {
+                inner(old, new, old_at + 1, new_at, memo).max(inner(
+                    old,
+                    new,
+                    old_at,
+                    new_at + 1,
+                    memo,
+                ))
+            };
+            memo.insert(key, length);
+            length
+        }
+        inner(old, new, 0, 0, &mut HashMap::new())
+    }
+
     #[test]
     fn myers_reconstructs_and_is_minimal() {
         let mut seed: u64 = 0x1234_5678_9abc_def0;
         let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             usize::try_from(seed >> 33).unwrap_or(0)
         };
         let alphabet: [&[u8]; 5] = [b"a\n", b"b\n", b"c\n", b"d\n", b"e\n"];
         for _ in 0..300 {
-            let n = next() % 30;
-            let m = next() % 30;
-            let a: Vec<&[u8]> = (0..n).map(|_| alphabet[next() % 5]).collect();
-            let b: Vec<&[u8]> = (0..m).map(|_| alphabet[next() % 5]).collect();
-            let ops = diff_lines(&a, &b);
-
-            let mut old = Vec::new();
-            let mut new = Vec::new();
-            let mut edits = 0usize;
-            for op in &ops {
-                if op.kind != OpKind::Insert {
-                    old.push(op.line);
-                }
-                if op.kind != OpKind::Delete {
-                    new.push(op.line);
-                }
-                if op.kind != OpKind::Equal {
-                    edits += 1;
-                }
-            }
-            assert_eq!(old, a);
-            assert_eq!(new, b);
-
-            let mut dp = vec![vec![0usize; m + 1]; n + 1];
-            for i in (0..n).rev() {
-                for j in (0..m).rev() {
-                    dp[i][j] = if a[i] == b[j] {
-                        dp[i + 1][j + 1] + 1
-                    } else {
-                        dp[i + 1][j].max(dp[i][j + 1])
-                    };
-                }
-            }
-            assert_eq!(edits, n + m - 2 * dp[0][0]);
+            let old_len = next() % 30;
+            let new_len = next() % 30;
+            let old: Vec<&[u8]> = (0..old_len)
+                .map(|_| alphabet.get(next() % 5).copied().unwrap_or(&b"a\n"[..]))
+                .collect();
+            let new: Vec<&[u8]> = (0..new_len)
+                .map(|_| alphabet.get(next() % 5).copied().unwrap_or(&b"a\n"[..]))
+                .collect();
+            let ops = diff_lines(&old, &new);
+            let (reconstructed_old, reconstructed_new, edits) = reconstruct(&ops);
+            assert_eq!(reconstructed_old, old);
+            assert_eq!(reconstructed_new, new);
+            assert_eq!(edits, old_len + new_len - 2 * lcs_length(&old, &new));
         }
+    }
+
+    #[test]
+    fn complete_alignment_does_not_use_the_patch_fallback_limit() {
+        let old = [b"keep\n".as_slice(), b"last\n".as_slice()];
+        let mut new = vec![b"insert\n".as_slice(); MYERS_MAX_D + 100];
+        new.push(b"keep\n");
+        new.push(b"changed\n");
+        let ops = diff_lines_complete(&old, &new);
+        let (reconstructed_old, reconstructed_new, _) = reconstruct(&ops);
+        assert_eq!(reconstructed_old, old);
+        assert_eq!(reconstructed_new, new);
+        assert!(
+            ops.iter()
+                .any(|op| op.kind == OpKind::Equal && op.line == b"keep\n")
+        );
     }
 
     #[test]

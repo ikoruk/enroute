@@ -76,6 +76,7 @@ impl From<query::Error> for Status {
             }
             query::Error::Moved(_) => Status::failed_precondition(error.to_string()),
             query::Error::Contended(_) => Status::aborted(error.to_string()),
+            query::Error::Exhausted(_) => Status::resource_exhausted(error.to_string()),
             query::Error::Failed(error) => internal(&error),
         }
     }

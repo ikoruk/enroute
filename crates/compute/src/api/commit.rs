@@ -277,7 +277,7 @@ mod tests {
             path: "a".into(),
             change: Some(path_change::Change::Put(PutFile {
                 content: bytes::Bytes::new(),
-                mode: WireFileMode::Executable as i32,
+                mode: WireFileMode::Executable.into(),
                 existing_blob_id: Some(ObjectId {
                     hex: "b".repeat(40),
                 }),

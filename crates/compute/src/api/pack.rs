@@ -53,7 +53,10 @@ fn strip_smart_http_prelude(body: Vec<u8>) -> Vec<u8> {
     if body.len() < 8 {
         return body;
     }
-    let Ok(len_str) = std::str::from_utf8(&body[..4]) else {
+    let Some(prefix) = body.get(..4) else {
+        return body;
+    };
+    let Ok(len_str) = std::str::from_utf8(prefix) else {
         return body;
     };
     let Ok(pkt_len) = usize::from_str_radix(len_str, 16) else {
@@ -61,10 +64,12 @@ fn strip_smart_http_prelude(body: Vec<u8>) -> Vec<u8> {
     };
     if pkt_len >= 4
         && pkt_len + 4 <= body.len()
-        && body[4..pkt_len].starts_with(b"# service=")
-        && &body[pkt_len..pkt_len + 4] == b"0000"
+        && body
+            .get(4..pkt_len)
+            .is_some_and(|p| p.starts_with(b"# service="))
+        && body.get(pkt_len..pkt_len + 4) == Some(b"0000".as_slice())
     {
-        return body[pkt_len + 4..].to_vec();
+        return body.get(pkt_len + 4..).unwrap_or_default().to_vec();
     }
     body
 }
@@ -176,7 +181,7 @@ impl PackService for Api {
         let key = parse_repo(req.repo.as_ref())?;
         let caller = parse_caller(req.caller)?;
         let kind = PackServiceKind::try_from(req.service)
-            .map_err(|_| Status::invalid_argument("invalid service kind"))?;
+            .map_err(|_error| Status::invalid_argument("invalid service kind"))?;
 
         let payload = match kind {
             PackServiceKind::UploadPack => {
@@ -269,8 +274,10 @@ impl PackService for Api {
                     .map_err(|e| pack_error(&e))?;
             }
             let rx = upload_pack_v0::handle(reading.snap, parsed);
-            let stream = crate::util::received(rx)
-                .map(|item| item.map(|data| PackDataChunk { data }).map_err(|e| pack_error(&e)));
+            let stream = crate::util::received(rx).map(|item| {
+                item.map(|data| PackDataChunk { data })
+                    .map_err(|e| pack_error(&e))
+            });
             return Ok(Response::new(Box::pin(stream)));
         };
 
@@ -321,9 +328,8 @@ impl PackService for Api {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("missing receive_pack header"))?;
-        let header = match first.part {
-            Some(receive_pack_request::Part::Header(h)) => h,
-            _ => return Err(Status::invalid_argument("first message must be header")),
+        let Some(receive_pack_request::Part::Header(header)) = first.part else {
+            return Err(Status::invalid_argument("first message must be header"));
         };
         let key = parse_repo(header.repo.as_ref())?;
         let caller = parse_caller(header.caller)?;
@@ -338,7 +344,8 @@ impl PackService for Api {
             },
             Err(status) => Err(anyhow::anyhow!("receive_pack stream error: {status}")),
         });
-        let data_stream = Box::pin(data_stream.try_filter(|b| futures::future::ready(!b.is_empty())));
+        let data_stream =
+            Box::pin(data_stream.try_filter(|b| futures::future::ready(!b.is_empty())));
 
         let payload = self
             .compute
